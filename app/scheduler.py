@@ -1,85 +1,56 @@
-"""The "always-on" part. Runs the agent loop in triage mode on a timer,
-independent of whether anyone has the dashboard open. Idempotent via a
-`last_run` checkpoint: a missed or double tick doesn't reprocess or
-duplicate flagged items on a clean run; a failed run is retried next tick
-rather than silently losing items (see `triage_job`)."""
+"""The always-on part: sweeps and voice upkeep on timers, independent of the UI."""
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.agent.loop import run_triage
-from app.auth.google_oauth import has_credentials
 from app.config import settings
-from app.connectors.calendar import CalendarConnector
-from app.connectors.gmail import GmailConnector
-from app.db import get_conn
 
 logger = logging.getLogger("scheduler")
-
-_gmail = GmailConnector()
-_calendar = CalendarConnector()
-_scheduler = AsyncIOScheduler()
+_scheduler: BackgroundScheduler | None = None
 
 
-def _get_last_run() -> datetime:
-    with get_conn() as conn:
-        row = conn.execute("SELECT last_run FROM scheduler_state WHERE id = 1").fetchone()
-    if row and row["last_run"]:
-        return datetime.fromisoformat(row["last_run"])
-    return datetime.now(timezone.utc) - timedelta(hours=24)  # first run: seed with last day
-
-
-def _set_last_run(ts: datetime) -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO scheduler_state (id, last_run) VALUES (1, ?)
-            ON CONFLICT(id) DO UPDATE SET last_run = excluded.last_run
-            """,
-            (ts.isoformat(),),
-        )
-
-
-def triage_job() -> None:
-    if not has_credentials():
-        logger.info("Skipping triage cycle: Google account not connected yet.")
-        return
-
-    since = _get_last_run()
-    now = datetime.now(timezone.utc)
-    all_ok = True
-
-    for connector in (_gmail, _calendar):
-        name = type(connector).__name__
+def _safe(name: str, fn):
+    def job():
         try:
-            new_items = connector.list_new_since(since)
-            if new_items:
-                summary = run_triage(new_items)
-                logger.info("Triage pass (%s, %d items): %s", name, len(new_items), summary)
-        except Exception:
-            logger.exception("Triage cycle failed for %s — will retry next tick", name)
-            all_ok = False
-
-    # Only advance the checkpoint on a clean pass, so a failure gets retried
-    # (possible duplicate flags on retry) rather than silently skipped.
-    if all_ok:
-        _set_last_run(now)
+            result = fn()
+            logger.info("%s finished: %s", name, result)
+        except Exception:  # noqa: BLE001
+            logger.exception("%s failed", name)
+    return job
 
 
-def start_scheduler() -> None:
-    _scheduler.add_job(
-        triage_job,
-        "interval",
-        minutes=settings.triage_interval_minutes,
-        id="triage",
-        replace_existing=True,
-    )
-    _scheduler.start()
+def _voice_upkeep():
+    from app.voice import finetune, style
+
+    polled = finetune.poll_jobs() if finetune.list_models() else 0
+    refreshed = style.maybe_refresh_style_card(settings.voice_dataset)
+    return {"polled": polled, "style_card_refreshed": refreshed}
 
 
-def stop_scheduler() -> None:
-    if _scheduler.running:
+def start() -> None:
+    global _scheduler
+    if not settings.enable_scheduler or _scheduler is not None:
+        return
+    from app.demo.reset import reset_demo
+    from app.sweeps.briefings import run_briefings
+    from app.sweeps.inbox import run_inbox_sweep
+    from app.sweeps.world import run_world_sweep
+
+    s = BackgroundScheduler(timezone="UTC", job_defaults={"coalesce": True, "max_instances": 1})
+    s.add_job(_safe("inbox", run_inbox_sweep), "interval", minutes=settings.triage_interval_minutes, id="inbox")
+    s.add_job(_safe("world", run_world_sweep), "interval", hours=settings.world_sweep_hours, id="world")
+    s.add_job(_safe("briefings", run_briefings), "interval", minutes=30, id="briefings")
+    s.add_job(_safe("voice", _voice_upkeep), "interval", minutes=10, id="voice")
+    if settings.judge_password:
+        s.add_job(_safe("demo_reset", reset_demo), "cron", hour=3, minute=0, id="demo_reset")
+    s.start()
+    _scheduler = s
+
+
+def stop() -> None:
+    global _scheduler
+    if _scheduler is not None:
         _scheduler.shutdown(wait=False)
+        _scheduler = None

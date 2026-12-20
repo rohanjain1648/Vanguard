@@ -1,91 +1,77 @@
 import json
-from types import SimpleNamespace
 
-import app.skills  # noqa: F401 - registers flag_item and friends
-from app.agent import loop as agent_loop
-from app.db import get_conn
+import pytest
 
-
-class _FakeFunction:
-    def __init__(self, name: str, arguments: str) -> None:
-        self.name = name
-        self.arguments = arguments
+from app.agent import client, loop
+from app.skills.registry import register, tool_specs
+from tests.fakes import FakeLLM
 
 
-class _FakeToolCall:
-    def __init__(self, call_id: str, name: str, arguments: str) -> None:
-        self.id = call_id
-        self.function = _FakeFunction(name, arguments)
-
-    def model_dump(self) -> dict:
-        return {
-            "id": self.id,
-            "type": "function",
-            "function": {"name": self.function.name, "arguments": self.function.arguments},
-        }
+@register(name="echo_probe", description="Echo for tests.",
+          parameters={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
+def echo_probe(text: str) -> dict:
+    return {"echo": text}
 
 
-class _FakeMessage:
-    def __init__(self, content: str | None = None, tool_calls: list | None = None) -> None:
-        self.content = content
-        self.tool_calls = tool_calls or []
+@pytest.fixture
+def fake():
+    f = FakeLLM()
+    client.set_llm(f)
+    yield f
+    client.set_llm(None)
 
 
-def _fake_response(message: _FakeMessage):
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+def test_loop_returns_plain_answer(fake):
+    fake.script = ["hello founder"]
+    assert loop.run_chat("s1", "hi") == "hello founder"
 
 
-def test_triage_loop_executes_tool_call_and_returns_final_text(monkeypatch):
-    responses = [
-        _fake_response(
-            _FakeMessage(
-                tool_calls=[
-                    _FakeToolCall(
-                        "call_1",
-                        "flag_item",
-                        json.dumps(
-                            {
-                                "subject": "Contract renewal",
-                                "reason": "Needs a reply by Friday",
-                                "suggested_action": "Send confirmation",
-                            }
-                        ),
-                    )
-                ]
-            )
-        ),
-        _fake_response(_FakeMessage(content="Flagged 1 item.")),
+def test_loop_executes_read_tool_then_answers(fake):
+    fake.script = [{"tool_calls": [{"name": "echo_probe", "arguments": {"text": "ping"}}]}, "done"]
+    assert loop.run_chat("s1", "use the tool") == "done"
+    tool_msgs = [m for m in fake.calls[1]["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_msgs[0]["content"]) == {"echo": "ping"}
+
+
+def test_loop_feeds_back_parse_error(fake):
+    fake.script = [
+        {"tool_calls": [{"name": "echo_probe", "arguments": {}, "raw": "{bad", "parse_error": "invalid JSON arguments: x"}]},
+        "recovered",
     ]
-
-    def fake_chat_completion(messages, tools=None):
-        return responses.pop(0)
-
-    monkeypatch.setattr(agent_loop, "chat_completion", fake_chat_completion)
-
-    summary = agent_loop.run_triage(
-        [{"id": "1", "type": "email", "summary": "Contract renewal — please confirm"}]
-    )
-
-    assert summary == "Flagged 1 item."
-
-    with get_conn() as conn:
-        row = conn.execute("SELECT * FROM triage_items").fetchone()
-    assert row["subject"] == "Contract renewal"
-    assert row["status"] == "pending"
+    assert loop.run_chat("s1", "go") == "recovered"
+    tool_msgs = [m for m in fake.calls[1]["messages"] if m["role"] == "tool"]
+    assert "invalid JSON arguments" in tool_msgs[0]["content"]
+    assistant = [m for m in fake.calls[1]["messages"] if m["role"] == "assistant"][0]
+    assert assistant["tool_calls"][0]["function"]["arguments"] == "{}"
 
 
-def test_loop_stops_after_max_iterations_without_crashing(monkeypatch):
-    # The model calls a tool forever and never returns a final answer —
-    # the loop must cap out gracefully rather than looping indefinitely.
-    def always_tool_call(messages, tools=None):
-        return _fake_response(
-            _FakeMessage(
-                tool_calls=[_FakeToolCall("call_x", "create_task", json.dumps({"text": "x"}))]
-            )
-        )
+def test_unknown_tool_reported_not_raised(fake):
+    fake.script = [{"tool_calls": [{"name": "nope", "arguments": {}}]}, "ok then"]
+    assert loop.run_chat("s1", "go") == "ok then"
+    tool_msgs = [m for m in fake.calls[1]["messages"] if m["role"] == "tool"]
+    assert "Unknown skill" in tool_msgs[0]["content"]
 
-    monkeypatch.setattr(agent_loop, "chat_completion", always_tool_call)
 
-    result = agent_loop.run_triage([{"id": "1", "type": "email", "summary": "whatever"}])
+def test_iteration_cap_message(fake):
+    fake.responder = lambda _: {"tool_calls": [{"name": "echo_probe", "arguments": {"text": "again"}}]}
+    reply = loop.run_chat("s1", "loop forever")
+    assert "wasn't able to finish" in reply
+    assert len(fake.calls) == loop.MAX_ITERATIONS
 
-    assert "allotted steps" in result
+
+def test_tool_specs_filter_by_kind():
+    names = {s["function"]["name"] for s in tool_specs({"read"})}
+    assert "echo_probe" in names
+
+
+def test_triage_sets_current_source(fake):
+    seen = {}
+
+    @register(name="source_probe", description="t", parameters={"type": "object", "properties": {}})
+    def source_probe() -> dict:
+        seen["source"] = loop.current_source.get()
+        return {}
+
+    fake.script = [{"tool_calls": [{"name": "source_probe", "arguments": {}}]}, "nothing to flag"]
+    loop.run_triage([{"id": "m1", "type": "email", "summary": "hi"}], source="inbox")
+    assert seen["source"] == "inbox"

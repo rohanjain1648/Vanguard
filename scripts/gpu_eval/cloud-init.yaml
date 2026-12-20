@@ -1,0 +1,9 @@
+#cloud-config
+# Nebius AI Cloud preemptible GPU VM for evaluating the fine-tuned voice model.
+# Installs vLLM + training deps. Pass as user-data when creating the VM.
+package_update: true
+packages: [python3-venv, git]
+runcmd:
+  - python3 -m venv /opt/voice && /opt/voice/bin/pip install --upgrade pip
+  - /opt/voice/bin/pip install "vllm>=0.6" "trl>=0.12" "peft>=0.13" "datasets>=3.0" accelerate
+  - mkdir -p /opt/chief && chown -R ubuntu:ubuntu /opt/chief

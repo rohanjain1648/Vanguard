@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Chief</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%226%22 fill=%22%231C2230%22/%3E%3Crect x=%224%22 y=%224%22 width=%226%22 height=%2224%22 rx=%222%22 fill=%22%232440B8%22/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400&family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/app.css?v=3">
+</head>
+<body class="login-body">
+  <main class="login">
+    <p class="wordmark">Chief</p>
+    <p class="login-line">A chief of staff for solo founders. It reads your inbox and the news, drafts in your voice, and waits for your yes.</p>
+    <form method="post" action="/login">
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>
+      {% if error %}<p class="error" role="alert">{{ error }} Check it and try again.</p>{% endif %}
+      <button class="btn btn-primary" type="submit">Sign in</button>
+    </form>
+    {% if judge_enabled %}
+    <p class="fine">Judging the hackathon? Use the demo password from the submission page. Demo sends only reach test inboxes.</p>
+    {% endif %}
+  </main>
+</body>
+</html>
