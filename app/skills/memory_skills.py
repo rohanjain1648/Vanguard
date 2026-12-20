@@ -21,6 +21,10 @@ from app.skills.registry import register
     },
 )
 def remember_fact(text: str) -> dict:
+    from app.agent.loop import current_actor
+
+    if current_actor.get() != "owner":
+        return {"status": "not saved", "reason": "demo mode: memory is read-only for judges"}
     fact_id = memory.remember_fact(text, source="chat")
     return {"id": fact_id, "status": "remembered"}
 

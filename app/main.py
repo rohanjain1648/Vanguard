@@ -1,113 +1,48 @@
+"""Chief 2 — app factory."""
 from __future__ import annotations
 
 import logging
-import uuid
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
-import app.skills  # noqa: F401  (import for its side effect: registers all skills)
-from app import memory
-from app.agent.loop import run_chat
-from app.auth.google_oauth import exchange_code, get_authorization_url, has_credentials
-from app.db import get_conn, init_db
-from app.scheduler import start_scheduler, stop_scheduler
+import app.skills.all  # noqa: F401  (registers every skill)
+from app import scheduler
+from app.config import check_session_secret, settings
+from app.db import init_db
+from app.routes import chat, connections, pages, proposals, system, voice, watchlist
+from app.voice.style import install_hooks
 
-logging.basicConfig(level=logging.INFO)
-
-app = FastAPI(title="Personal AI Chief-of-Staff")
-templates = Jinja2Templates(directory="app/templates")
-app.mount("/static", StaticFiles(directory="app/static"), name="static")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
-@app.on_event("startup")
-def on_startup() -> None:
+@asynccontextmanager
+async def lifespan(_: FastAPI):
     init_db()
-    start_scheduler()
+    install_hooks()
+    if settings.fake_services:
+        from app.demo.fakes import seed_fake_mode
+
+        seed_fake_mode()
+    scheduler.start()
+    yield
+    scheduler.stop()
 
 
-@app.on_event("shutdown")
-def on_shutdown() -> None:
-    stop_scheduler()
+def create_app() -> FastAPI:
+    check_session_secret(settings)
+    init_db()
+    install_hooks()
+    application = FastAPI(title="Chief — founder's chief of staff", lifespan=lifespan)
+    application.add_middleware(SessionMiddleware, secret_key=settings.session_secret, same_site="lax",
+                               https_only=settings.app_base_url.startswith("https://"), max_age=14 * 24 * 3600)
+    application.mount("/static", StaticFiles(directory="app/static"), name="static")
+    for router in (pages.router, proposals.router, watchlist.router, voice.router, connections.router, chat.router,
+                   system.router):
+        application.include_router(router)
+    return application
 
 
-@app.get("/", response_class=HTMLResponse)
-def dashboard(request: Request) -> HTMLResponse:
-    return templates.TemplateResponse(
-        "index.html", {"request": request, "connected": has_credentials()}
-    )
-
-
-@app.get("/auth/google/login")
-def google_login() -> RedirectResponse:
-    return RedirectResponse(get_authorization_url())
-
-
-@app.get("/auth/google/callback")
-def google_callback(request: Request) -> RedirectResponse:
-    exchange_code(str(request.url))
-    return RedirectResponse("/")
-
-
-@app.get("/api/triage")
-def list_triage(status: str = "pending") -> list[dict]:
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM triage_items WHERE status = ? ORDER BY created_at DESC",
-            (status,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-@app.post("/api/triage/{item_id}/accept")
-def accept_triage_item(item_id: int) -> dict:
-    _set_triage_status(item_id, "actioned")
-    return {"status": "actioned"}
-
-
-@app.post("/api/triage/{item_id}/dismiss")
-def dismiss_triage_item(item_id: int) -> dict:
-    _set_triage_status(item_id, "dismissed")
-    return {"status": "dismissed"}
-
-
-def _set_triage_status(item_id: int, status: str) -> None:
-    with get_conn() as conn:
-        conn.execute("UPDATE triage_items SET status = ? WHERE id = ?", (status, item_id))
-
-
-class ChatRequest(BaseModel):
-    session_id: str | None = None
-    message: str
-
-
-@app.post("/api/chat")
-def chat(req: ChatRequest) -> dict:
-    session_id = req.session_id or str(uuid.uuid4())
-    reply = run_chat(session_id, req.message)
-    return {"session_id": session_id, "reply": reply}
-
-
-@app.get("/api/memory")
-def list_memory() -> list[dict]:
-    return memory.list_facts()
-
-
-@app.delete("/api/memory/{fact_id}")
-def delete_memory(fact_id: int) -> dict:
-    memory.delete_fact(fact_id)
-    return {"status": "deleted"}
-
-
-@app.post("/api/memory/forget-all")
-def forget_all_memory() -> dict:
-    memory.forget_all()
-    return {"status": "forgotten"}
-
-
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok"}
+app = create_app()

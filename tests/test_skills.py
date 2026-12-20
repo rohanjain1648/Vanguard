@@ -1,75 +1,86 @@
+import base64
+import io
 import json
-from datetime import datetime, timedelta
 
-import app.skills  # noqa: F401 - import registers every skill
-from app.db import get_conn
-from app.skills import calendar_skills
-from app.skills.registry import execute, tool_specs
+import pytest
+from PIL import Image
 
-
-def test_all_expected_skills_are_registered():
-    names = {spec["function"]["name"] for spec in tool_specs()}
-    assert {
-        "list_new_emails",
-        "summarize_thread",
-        "draft_reply",
-        "list_upcoming_events",
-        "find_free_slot",
-        "schedule_event",
-        "create_task",
-        "remember_fact",
-        "search_memory",
-        "flag_item",
-    }.issubset(names)
+from app.agent import client
+from app.integrations import composio_gw, tavily_gw
+from app.skills import app_skills, web_skills
+from app.skills.registry import execute, registered
+from tests.fakes import FakeApps, FakeLLM, FakeWeb
 
 
-def test_create_task_skill_persists_a_row():
-    result = json.loads(execute("create_task", {"text": "Buy milk"}))
-    assert result["status"] == "created"
-
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT text FROM tasks WHERE id = ?", (result["id"],)
-        ).fetchone()
-    assert row["text"] == "Buy milk"
+@pytest.fixture
+def apps():
+    fake = FakeApps()
+    composio_gw.set_apps(fake)
+    yield fake
+    composio_gw.set_apps(None)
 
 
-def test_execute_unknown_skill_returns_error_not_an_exception():
-    result = json.loads(execute("does_not_exist", {}))
-    assert "error" in result
+def test_read_skills_registered_as_read():
+    kinds = registered()
+    for name in ("list_recent_emails", "get_email_thread", "list_upcoming_events", "list_slack_mentions",
+                 "list_github_issues", "read_attachment", "web_search", "web_extract"):
+        assert kinds[name] == "read"
 
 
-def test_execute_catches_exceptions_from_skill_function():
-    # create_task requires `text` — calling with no args should be caught
-    # and surfaced to the model, not raised.
-    result = json.loads(execute("create_task", {}))
-    assert "error" in result
+def test_list_recent_emails_calls_catalog_slug(apps):
+    apps.responses["GMAIL_FETCH_EMAILS"] = {"messages": [{"messageId": "m1", "subject": "Hi", "sender": "a@x.com",
+                                                          "messageText": "hello"}]}
+    out = app_skills.list_recent_emails(hours_back=12)
+    assert apps.slugs() == ["GMAIL_FETCH_EMAILS"]
+    assert apps.executed[0][1]["query"].startswith("after:")
+    assert out[0]["subject"] == "Hi"
 
 
-def test_find_free_slot_skips_busy_ranges(monkeypatch):
-    range_start = datetime(2026, 9, 1, 9, 0)
-    range_end = datetime(2026, 9, 1, 12, 0)
-    busy_end = range_start + timedelta(minutes=30)
+def test_get_email_thread_truncates(apps):
+    apps.responses["GMAIL_FETCH_MESSAGE_BY_THREAD_ID"] = {"messages": [{"messageId": "m1", "messageText": "x" * 20000}]}
+    out = app_skills.get_email_thread("t1")
+    assert len(out["messages"][0]["text"]) <= app_skills.MAX_TEXT + 20
 
-    def fake_list_events(_start, _end):
-        return [
-            {
-                "id": "evt-1",
-                "title": "Standup",
-                "start": range_start.isoformat(),
-                "end": busy_end.isoformat(),
-                "attendees": [],
-            }
-        ]
 
-    monkeypatch.setattr(calendar_skills._calendar, "list_events", fake_list_events)
+def test_failed_read_reports_error(apps):
+    apps.responses["GOOGLECALENDAR_EVENTS_LIST"] = RuntimeError("not connected")
+    out = json.loads(execute("list_upcoming_events", {}))
+    assert "error" in out
 
-    slots = calendar_skills.find_free_slot(
-        duration_minutes=30,
-        range_start=range_start.isoformat(),
-        range_end=range_end.isoformat(),
-    )
 
-    assert slots
-    first_slot = datetime.fromisoformat(slots[0])
-    assert first_slot >= busy_end
+def test_web_search_returns_results():
+    tavily_gw.set_web(FakeWeb({"acme": [{"url": "https://n.com/1", "title": "Acme raises", "content": "c", "score": 1}]}))
+    try:
+        out = web_skills.web_search("Acme layoffs")
+    finally:
+        tavily_gw.set_web(None)
+    assert out[0]["title"] == "Acme raises"
+
+
+def _png_b64() -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 20), "white").save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@pytest.mark.parametrize("payload_key", ["data", "attachment_data"])
+def test_read_attachment_downloads_and_describes(apps, payload_key):
+    apps.responses["GMAIL_GET_ATTACHMENT"] = {payload_key: _png_b64()}
+    fake = FakeLLM(["Screenshot: checkout page shows error 500"])
+    client.set_llm(fake)
+    try:
+        out = app_skills.read_attachment("m1", "a1", "bug.png", "image/png")
+    finally:
+        client.set_llm(None)
+    assert "error 500" in out["description"]
+
+
+def test_read_attachment_from_file_path(apps, tmp_path):
+    path = tmp_path / "bug.png"
+    path.write_bytes(base64.b64decode(_png_b64()))
+    apps.responses["GMAIL_GET_ATTACHMENT"] = {"file": str(path)}
+    client.set_llm(FakeLLM(["described"]))
+    try:
+        assert app_skills.read_attachment("m1", "a1", "bug.png", "image/png")["description"] == "described"
+    finally:
+        client.set_llm(None)

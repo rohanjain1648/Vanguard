@@ -1,45 +1,151 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chief</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%226%22 fill=%22%231C2230%22/%3E%3Crect x=%224%22 y=%224%22 width=%226%22 height=%2224%22 rx=%222%22 fill=%22%232440B8%22/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,500&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/app.css?v=3">
 </head>
-<body class="bg-slate-50 text-slate-900 min-h-screen">
-  <div class="max-w-3xl mx-auto p-6">
-    <header class="flex items-center justify-between mb-6">
-      <h1 class="text-xl font-semibold">Chief — your personal AI chief-of-staff</h1>
-      {% if not connected %}
-        <a href="/auth/google/login" class="bg-slate-900 text-white px-4 py-2 rounded-md text-sm">
-          Connect Google
-        </a>
-      {% else %}
-        <span class="text-sm text-emerald-700 bg-emerald-100 px-3 py-1 rounded-full">Connected</span>
-      {% endif %}
-    </header>
+<body data-role="{{ role }}">
+  {% if role == "judge" %}
+  <div class="banner" role="status">Demo mode — sends go only to test inboxes; resets nightly</div>
+  {% endif %}
+  {% if fake %}
+  <div class="banner banner-quiet" role="status">Fake services mode: no model, inbox or web calls are made. Data is made up.</div>
+  {% endif %}
 
-    <nav class="flex gap-2 mb-6">
-      <button id="tab-dashboard" class="px-4 py-2 rounded-md bg-slate-900 text-white text-sm">Dashboard</button>
-      <button id="tab-chat" class="px-4 py-2 rounded-md bg-slate-200 text-sm">Chat</button>
+  <header class="top">
+    <a class="wordmark" href="/">Chief</a>
+    <nav class="tabs" role="tablist" aria-label="Sections">
+      <button role="tab" data-tab="today" aria-selected="true">Today <span class="count" id="count-pending"></span></button>
+      <button role="tab" data-tab="watchlist" aria-selected="false">Watchlist</button>
+      <button role="tab" data-tab="voice" aria-selected="false">Voice</button>
+      <button role="tab" data-tab="chat" aria-selected="false">Chat</button>
+      <button role="tab" data-tab="connections" aria-selected="false">Connections</button>
     </nav>
+    <div class="meta" id="usage">Runs on Nebius · {{ reasoner_model }} · <span id="usage-calls">0</span> calls</div>
+    <form method="post" action="/logout"><button class="link" type="submit">Sign out</button></form>
+  </header>
 
-    <section id="view-dashboard">
-      <p class="text-sm text-slate-500 mb-3">Flagged while you were away. Nothing here is sent or finalized without you.</p>
-      <div id="triage-list" class="space-y-3"></div>
-      <p id="triage-empty" class="text-sm text-slate-400 hidden">Nothing flagged right now.</p>
+  {% if missing and not fake and role == "owner" %}
+  <p class="setup-note">Not connected yet: {{ missing | join(", ") }}. Add these to <code>.env</code> and restart.</p>
+  {% endif %}
+
+  <main>
+    <section id="panel-today" class="panel" role="tabpanel">
+      <div class="today">
+        <div>
+          <div class="queue-head">
+            <h1>Waiting on you</h1>
+            <div class="filter" role="group" aria-label="Show">
+              <button class="chip" data-status="pending" aria-pressed="true">Pending</button>
+              <button class="chip" data-status="executed" aria-pressed="false">Done</button>
+              <button class="chip" data-status="failed" aria-pressed="false">Failed</button>
+              <button class="chip" data-status="dismissed" aria-pressed="false">Dismissed</button>
+            </div>
+          </div>
+          <div id="queue" class="queue" aria-live="polite"></div>
+        </div>
+        <aside class="side">
+          <div class="side-block">
+            <h2>Keys</h2>
+            <dl class="keys">
+              <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next, previous</dd>
+              <dt><kbd>a</kbd></dt><dd>Approve (saves a draft for email)</dd>
+              <dt><kbd>e</kbd></dt><dd>Edit</dd>
+              <dt><kbd>d</kbd></dt><dd>Dismiss</dd>
+            </dl>
+          </div>
+          <div class="side-block">
+            <h2>How this works</h2>
+            <p>Chief reads your inbox, calendar, Slack and GitHub, and watches the news about the companies you work with. It never acts on its own: everything here waits for your click.</p>
+          </div>
+          {% if role == "owner" %}
+          <div class="side-block" data-owner-only>
+            <h2>Run now</h2>
+            <div class="stack">
+              <button class="btn" data-sweep="inbox">Check inbox</button>
+              <button class="btn" data-sweep="world">Check the news</button>
+              <button class="btn" data-sweep="briefings">Prepare meeting briefs</button>
+              <button class="btn btn-quiet" id="demo-reset">Restore demo proposals</button>
+            </div>
+          </div>
+          {% endif %}
+        </aside>
+      </div>
     </section>
 
-    <section id="view-chat" class="hidden">
-      <div id="chat-log" class="space-y-3 mb-4 max-h-[60vh] overflow-y-auto"></div>
-      <form id="chat-form" class="flex gap-2">
-        <input id="chat-input" type="text" placeholder="Ask anything — e.g. 'clear my afternoon'"
-               class="flex-1 border border-slate-300 rounded-md px-3 py-2 text-sm" autocomplete="off" />
-        <button type="submit" class="bg-slate-900 text-white px-4 py-2 rounded-md text-sm">Send</button>
+    <section id="panel-watchlist" class="panel" role="tabpanel" hidden>
+      <h1>Watchlist</h1>
+      <p class="lede">Companies and topics Chief searches the news for, every few hours. A story only reaches you if it touches something you've committed to.</p>
+      <form id="add-target" class="inline-form">
+        <label>Name <input name="name" required maxlength="120" placeholder="e.g. Stripe"></label>
+        <label>Kind
+          <select name="kind">
+            <option>customer</option><option>prospect</option><option>competitor</option>
+            <option selected>vendor</option><option>investor</option><option>topic</option>
+          </select>
+        </label>
+        <button class="btn" type="submit">Watch</button>
+        {% if role == "owner" %}<button class="btn btn-quiet" type="button" id="suggest" data-owner-only>Suggest from my inbox</button>{% endif %}
+      </form>
+      <div class="cols">
+        <div>
+          <h2>Suggested</h2><ul id="targets-suggested" class="rows"></ul>
+          <h2>Watching</h2><ul id="targets-active" class="rows"></ul>
+          <h2>Muted</h2><ul id="targets-muted" class="rows"></ul>
+        </div>
+        <div>
+          <h2>Recent stories</h2><ul id="signals" class="rows"></ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-voice" class="panel" role="tabpanel" hidden>
+      <h1>Voice</h1>
+      <p class="lede">Drafts are rewritten to sound like you. Each version is scored on replies it never saw: a blind judge model rates them, and embeddings measure how close they land to what was really sent. A new version only goes live if it beats the current one on both.</p>
+      <figure class="chart-wrap">
+        <div id="voice-chart"></div>
+        <figcaption id="voice-legend"></figcaption>
+      </figure>
+      <div id="voice-datasets" class="cols"></div>
+      <h2>Fine-tuning jobs</h2>
+      <div id="voice-models"></div>
+      {% if role == "owner" %}
+      <div class="stack-row" data-owner-only>
+        <label>Dataset <select id="voice-dataset"></select></label>
+        <button class="btn" id="voice-style">Rebuild style card</button>
+        <button class="btn" id="voice-eval">Run evaluation</button>
+        <button class="btn btn-primary" id="voice-finetune">Start fine-tune on Token Factory</button>
+      </div>
+      {% endif %}
+      <p class="fine">Your own emails never leave this server except to Nebius for training and scoring. This page shows counts and scores only, never your messages.</p>
+    </section>
+
+    <section id="panel-chat" class="panel" role="tabpanel" hidden>
+      <h1>Ask Chief</h1>
+      <div id="chat-log" class="chat-log" aria-live="polite">
+        <p class="empty">Ask about your week, a customer, or what to reply to someone. Anything Chief wants to do shows up in Today for you to approve.</p>
+      </div>
+      <form id="chat-form" class="chat-form">
+        <label class="sr-only" for="chat-input">Message</label>
+        <textarea id="chat-input" rows="2" maxlength="4000" placeholder="What's on my plate before Thursday?"></textarea>
+        <button class="btn btn-primary" type="submit">Send</button>
       </form>
     </section>
-  </div>
 
-  <script src="/static/app.js"></script>
+    <section id="panel-connections" class="panel" role="tabpanel" hidden>
+      <h1>Connections</h1>
+      <p class="lede">Chief reaches your apps through Composio. It can read freely; it can only write after you approve a proposal.</p>
+      <ul id="connections" class="rows"></ul>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

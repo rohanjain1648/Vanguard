@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cream-palette",
+        "value": "*",
+        "files": [
+          "app/templates/index.html"
+        ],
+        "createdAt": "2026-12-20T05:23:40.130Z",
+        "reason": "approved Chief 2 plan Task 14 brief specifies 'warm off-white, ink text, one accent' (plan approved by user); accent is ink-blue, not terracotta"
+      },
+      {
+        "rule": "cream-palette",
+        "value": "*",
+        "files": [
+          "app/templates/login.html"
+        ],
+        "createdAt": "2026-12-20T05:23:40.497Z",
+        "reason": "approved Chief 2 plan Task 14 brief specifies 'warm off-white, ink text, one accent' (plan approved by user); accent is ink-blue, not terracotta"
+      }
+    ]
+  }
+}
